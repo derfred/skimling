@@ -69,12 +69,39 @@ skimling/
   mcp_server.py  # the MCP tools and instructions
   app.py         # FastAPI: /mcp, /healthz, /status; `skimling serve`
   logs.py        # JSON lines for Loki (as in remarkling)
+deploy/jsonnet/  # Kubernetes objects as a jsonnet library; VERSION = the release version
+scripts/release.sh
 ```
+
+## Releases and deployment
+
+This repo publishes releases and deploys nothing itself. A deployment pins a release of the
+jsonnet library in `deploy/jsonnet/` and moves the pin when a new release comes out.
+
+- **Releases.** `deploy/jsonnet/VERSION` is the release version. Release `vX.Y.Z` publishes the
+  image `ghcr.io/derfred/skimling:X.Y.Z` and a GitHub release. The library at tag `vX.Y.Z`
+  deploys exactly that image, and release images are never overwritten. To cut a release, run
+  the **Release** workflow with a bump (`patch`, `minor` or `major`) from the GitHub app or
+  website, or run `scripts/release.sh [patch|minor|major]` on `main`. Either way, the commit
+  is tested first.
+- **Commit images.** CI pushes `sha-<commit>` for every push, for trying a commit out.
+  `.github/workflows/ghcr-cleanup.yml` deletes them weekly once they are 30 days old. Release
+  images and `latest` are kept.
+- **The library.** `objects(config)` renders a Deployment (one container, read-only root, port
+  8000) and a ClusterIP Service on port 80. It renders no Namespace, Secret, RBAC, ingress or
+  network policy: those belong to the deployment. The settings are in
+  `deploy/jsonnet/config.libsonnet`:
+  - `secretName`: its keys become env vars, here `FEEDLY_ACCESS_TOKEN`. It's optional, so the
+    pod starts without it.
+  - `env`: plain settings.
+  - `host`: added to `MCP_ALLOWED_HOSTS` next to the Service's in-cluster names.
+  - `resources`.
+
+  ```jsonnet
+  local skimling = import 'github.com/derfred/skimling/deploy/jsonnet/main.libsonnet';
+  skimling.objects(skimling.config { namespace: 'skimling' })
+  ```
 
 ## Not done yet
 
-- Deployment: a jsonnet library under `deploy/` like remarkling's, and the app in
-  bugzoo-infrastructure (namespace, Secret for the token, ingress, egress to cloud.feedly.com and
-  to article sites).
-- A release workflow (X.Y.Z images). CI pushes `sha-<commit>` images only.
 - Marking a whole category read up to an entry (Feedly's `lastReadEntryId`).

@@ -14,8 +14,8 @@ jobs:
   test:
     uses: ./.github/workflows/tests.yml
 
-  # sha-<full sha> on every push, for trying a commit out. Production should run
-  # release images (X.Y.Z) only; there is no release workflow yet.
+  # sha-<full sha> on every push, for trying a commit out. Production only ever
+  # runs release images (X.Y.Z, built by release.yml).
   build-and-push:
     needs: [test]
     if: github.event_name == 'push'

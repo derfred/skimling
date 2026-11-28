@@ -4,3 +4,5 @@ tests
 .env*
 .github
 .venv
+deploy
+scripts
