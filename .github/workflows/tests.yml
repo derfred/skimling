@@ -1,0 +1,28 @@
+name: Tests
+
+# Reusable: the test suite. Called by ci.yml on every push and PR.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test (default: the triggering one)"
+        type: string
+        default: ""
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      - run: uv sync --locked
+
+      - run: uv run pytest
