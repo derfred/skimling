@@ -1,7 +1,7 @@
 [project]
 name = "skimling"
 version = "0.1.0"
-description = "Feedly unread items, articles and markers as an MCP server for Claude conversations."
+description = "Miniflux unread items, articles and markers as an MCP server for Claude conversations."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

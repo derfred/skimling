@@ -1,4 +1,4 @@
-"""What the tools do: Feedly's responses turned into compact rows and readable markdown."""
+"""What the tools do: Miniflux's responses turned into compact rows and readable markdown."""
 
 from __future__ import annotations
 
@@ -10,111 +10,142 @@ from typing import Awaitable, Callable
 
 from .config import get_settings
 from .content import FetchError, fetch_article, plain, to_markdown
-from .feedly import FeedlyClient, FeedlyError
+from .miniflux import MAX_LIMIT, MinifluxClient, MinifluxError, NotFound
 
 log = logging.getLogger(__name__)
 
 SUMMARY_CHARS = 240
-# Below this much text, Feedly holds a teaser rather than the article: fetch the original page.
+MAX_PAGE = 100  # rows per page; Miniflux allows more, context does not
+# Below this much text, Miniflux holds a teaser rather than the article: fetch the original page.
 SHORT_CONTENT_CHARS = 1500
-MARK_ACTIONS = {"read": "markAsRead", "unread": "keepUnread", "saved": "markAsSaved", "unsaved": "markAsUnsaved"}
+MARK_CHANGES = {"read": {"status": "read"}, "unread": {"status": "unread"},
+                "saved": {"starred": True}, "unsaved": {"starred": False}}
 
 
-def _iso(ms: int | None) -> str | None:
-    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="minutes") if ms else None
+def _datetime(value: str) -> datetime:
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError as e:
+        raise MinifluxError(f"Not an ISO date/time: {value!r}.") from e
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
-def _ms(value: str) -> int:
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1000)
+def _epoch(value: str) -> int:
+    return int(_datetime(value).timestamp())
 
 
-def entry_url(entry: dict) -> str | None:
-    if entry.get("canonicalUrl"):
-        return entry["canonicalUrl"]
-    for alt in entry.get("alternate") or []:
-        if alt.get("href"):
-            return alt["href"]
-    origin_id = entry.get("originId") or ""
-    return origin_id if origin_id.startswith("http") else None
+@dataclass
+class Cursor:
+    """Where a page ended: the last entry's publication second, and the entries of that second
+    already shown. Not an offset, because marking a page read would shift the unread entries and
+    the next offset would skip some."""
+    second: int
+    seen: list[int]
 
+    def __str__(self) -> str:
+        return f"{self.second}:{','.join(map(str, self.seen))}"
 
-def entry_html(entry: dict) -> str:
-    """The fullest body Feedly has: full content (Feedly's extraction), content, then summary."""
-    for key in ("fullContent", "content", "summary"):
-        value = entry.get(key)
-        body = value.get("content") if isinstance(value, dict) else value
-        if body:
-            return body
-    return ""
+    @classmethod
+    def parse(cls, value: str) -> Cursor:
+        try:
+            second, _, seen = value.partition(":")
+            return cls(int(second), [int(i) for i in seen.split(",")])
+        except ValueError as e:
+            raise MinifluxError(f"Not a continuation from a previous result: {value!r}.") from e
 
 
 def row(entry: dict) -> dict:
-    body = entry_html(entry)
     return {
         "id": entry["id"],
         "title": plain(entry.get("title") or "(untitled)"),
-        "source": (entry.get("origin") or {}).get("title"),
-        "published": _iso(entry.get("published") or entry.get("crawled")),
-        "url": entry_url(entry),
-        "summary": plain(body, SUMMARY_CHARS),
-        "saved": any(t.get("id", "").endswith("/tag/global.saved") for t in entry.get("tags") or []),
+        "source": (entry.get("feed") or {}).get("title"),
+        "published": _datetime(entry["published_at"]).astimezone(timezone.utc).isoformat(timespec="minutes"),
+        "url": entry.get("url") or None,
+        "summary": plain(entry.get("content") or "", SUMMARY_CHARS),
+        "saved": bool(entry.get("starred")),
     }
 
 
 @dataclass
 class Skim:
-    feedly: FeedlyClient
+    miniflux: MinifluxClient
     fetch: Callable[[str], Awaitable[str]]
 
-    async def _stream(self, category: str | None) -> tuple[str, str]:
-        """(stream id, label) for a category label, a full stream id, or everything."""
-        if not category or category.lower() in ("all", "global.all"):
-            return await self.feedly.all_stream(), "all"
-        if category.lower() in ("saved", "read later", "global.saved"):
-            return await self.feedly.saved_stream(), "saved"
-        if category.startswith(("user/", "feed/")):
-            return category, category
-        cats = await self.feedly.categories()
+    async def _filter(self, category: str | None) -> tuple[dict, str]:
+        """(entry filter, label) for a category title or id, "saved", or everything.
+
+        Titles win over keywords and ids: Miniflux names a new account's category "All".
+        """
+        if not category:
+            return {}, "all subscriptions"
+        cats = await self.miniflux.categories()
         for c in cats:
-            if (c.get("label") or "").lower() == category.lower():
-                return c["id"], c["label"]
-        labels = ", ".join(c.get("label", "?") for c in cats) or "none"
-        raise FeedlyError(f"No Feedly category {category!r}. Categories: {labels}.")
+            if c["title"].lower() == category.lower():
+                return {"category_id": c["id"]}, c["title"]
+        for c in cats:
+            if str(c["id"]) == category:
+                return {"category_id": c["id"]}, c["title"]
+        if category.lower() == "all":
+            return {}, "all subscriptions"
+        if category.lower() in ("saved", "starred"):
+            return {"starred_only": True}, "saved"
+        titles = ", ".join(c["title"] for c in cats) or "none"
+        raise MinifluxError(f"No Miniflux category {category!r}. Categories: {titles}.")
 
     async def categories(self) -> dict:
-        cats = await self.feedly.categories()
-        counts = await self.feedly.unread_counts()
-        all_id = await self.feedly.all_stream()
-        return {
-            "unread_total": counts.get(all_id, 0),
-            "categories": [{"label": c.get("label"), "id": c["id"], "unread": counts.get(c["id"], 0)} for c in cats],
-        }
+        cats = [{"label": c["title"], "id": c["id"], "unread": c.get("total_unread") or 0}
+                for c in await self.miniflux.categories()]
+        return {"unread_total": sum(c["unread"] for c in cats), "categories": cats}
 
-    async def list_entries(self, category: str | None = None, *, limit: int = 20, unread_only: bool = True,
+    async def list_entries(self, category: str | None = None, *, limit: int = 20,
                            newer_than: str | None = None, continuation: str | None = None) -> dict:
-        stream_id, label = await self._stream(category)
-        data = await self.feedly.stream_contents(
-            stream_id, count=limit, unread_only=unread_only, continuation=continuation,
-            newer_than_ms=_ms(newer_than) if newer_than else None)
-        items = [row(e) for e in data.get("items", [])]
-        log.info("listed entries", extra={"stream": label, "entries": len(items), "unread_only": unread_only})
-        out = {"category": label, "entries": items, "continuation": data.get("continuation")}
-        if unread_only:
-            out["unread_in_category"] = (await self.feedly.unread_counts()).get(stream_id)
+        """Unread entries."""
+        where, label = await self._filter(category)
+        where["unread_only"] = True
+        out, total = await self._page(where, label, limit, newer_than, continuation)
+        if newer_than or continuation:  # then total counts only what these let through
+            total = (await self.miniflux.entries(limit=1, **where))["total"]
+        return {**out, "unread_in_category": total}
+
+    async def list_saved(self, *, limit: int = 20, continuation: str | None = None) -> dict:
+        out, _ = await self._page({"starred_only": True}, "saved", limit, None, continuation)
         return out
 
-    async def get_entry(self, entry_id: str, *, fetch_original: bool | None = None,
+    async def _page(self, where: dict, label: str, limit: int, newer_than: str | None,
+                    continuation: str | None) -> tuple[dict, int]:
+        """(one page of rows with its continuation, Miniflux's total for the query)."""
+        limit = max(1, min(limit, MAX_PAGE))
+        cursor = Cursor.parse(continuation) if continuation else None
+        seen = cursor.seen if cursor else []
+        if len(seen) >= MAX_LIMIT:
+            raise MinifluxError(f"More than {MAX_LIMIT} entries published in the same second; "
+                                "use newer_than or a category to narrow the list.")
+        data = await self.miniflux.entries(
+            limit=limit + len(seen), **where,
+            published_after=_epoch(newer_than) if newer_than else None,
+            published_before=cursor.second + 1 if cursor else None)
+        found = data["entries"] or []
+        fresh = [e for e in found if e["id"] not in seen]
+        page = fresh[:limit]
+        next_ = None
+        if page and (len(fresh) > limit or data["total"] > len(found)):
+            second = _epoch(page[-1]["published_at"])
+            shown = [e["id"] for e in page if _epoch(e["published_at"]) == second]
+            if cursor and cursor.second == second:
+                shown = seen + shown
+            next_ = str(Cursor(second, shown))
+        log.info("listed entries", extra={"category": label, "entries": len(page)})
+        return {"category": label, "entries": [row(e) for e in page], "continuation": next_}, data["total"]
+
+    async def get_entry(self, entry_id: int, *, fetch_original: bool | None = None,
                         max_chars: int = 40_000) -> dict:
-        found = await self.feedly.entries([entry_id])
-        if not found:
-            raise FeedlyError(f"No Feedly entry {entry_id!r}.")
-        entry = found[0]
+        try:
+            entry = await self.miniflux.entry(entry_id)
+        except NotFound as e:
+            raise MinifluxError(f"No Miniflux entry {entry_id}.") from e
         info = row(entry)
-        body = to_markdown(entry_html(entry))
-        source = "feedly"
+        body = to_markdown(entry.get("content") or "")
+        source = "miniflux"
         note = None
         url = info["url"]
         want_original = fetch_original if fetch_original is not None else len(body) < SHORT_CONTENT_CHARS
@@ -124,7 +155,7 @@ class Skim:
                 if fetch_original or len(original) > len(body):
                     body, source = original, "original page"
             except FetchError as e:
-                note = f"Original page not fetched ({e}); this is Feedly's text."
+                note = f"Original page not fetched ({e}); this is Miniflux's text."
                 log.warning("original fetch failed", extra={"url": url, "error": str(e)})
         truncated = len(body) > max_chars
         if truncated:
@@ -137,25 +168,24 @@ class Skim:
             header.append(f"<{url}>")
         markdown = "\n".join(header) + "\n\n" + body
         return {**{k: info[k] for k in ("id", "title", "source", "published", "url")},
-                "author": entry.get("author"), "unread": entry.get("unread"), "text_from": source,
+                "author": entry.get("author") or None, "unread": entry.get("status") == "unread", "text_from": source,
                 "truncated": truncated, **({"note": note} if note else {}), "markdown": markdown}
 
-    async def mark(self, entry_ids: list[str], as_: str) -> dict:
-        if as_ not in MARK_ACTIONS:
-            raise FeedlyError(f"mark as one of {', '.join(MARK_ACTIONS)}, not {as_!r}.")
+    async def mark(self, entry_ids: list[int], as_: str) -> dict:
+        if as_ not in MARK_CHANGES:
+            raise MinifluxError(f"mark as one of {', '.join(MARK_CHANGES)}, not {as_!r}.")
         if not entry_ids:
             return {"marked": 0}
-        await self.feedly.mark(MARK_ACTIONS[as_], entry_ids)
+        await self.miniflux.update_entries(entry_ids, MARK_CHANGES[as_])
         log.info("marked entries", extra={"as": as_, "entries": len(entry_ids)})
         return {"marked": len(entry_ids), "as": as_}
 
     async def status(self) -> dict:
-        p = await self.feedly.profile()
-        return {"ok": True, "account": p.get("fullName") or p.get("givenName"), "plan": p.get("product"),
-                "rate_limit": self.feedly.rate.as_dict()}
+        me = await self.miniflux.me()
+        return {"ok": True, "account": me.get("username"), "miniflux_version": await self.miniflux.version()}
 
     async def aclose(self) -> None:
-        await self.feedly.aclose()
+        await self.miniflux.aclose()
 
 
 @lru_cache
@@ -165,4 +195,4 @@ def get_skim() -> Skim:
     async def fetch(url: str) -> str:
         return await fetch_article(url, timeout=s.fetch_timeout, max_bytes=s.fetch_max_bytes)
 
-    return Skim(FeedlyClient(s.feedly_token, s.feedly_api_url), fetch)
+    return Skim(MinifluxClient(s.miniflux_token, s.miniflux_url), fetch)

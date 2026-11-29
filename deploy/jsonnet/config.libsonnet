@@ -21,10 +21,14 @@
   host: null,
 
   // Every key of this Secret becomes an env var (see skimling/config.py):
-  // FEEDLY_ACCESS_TOKEN. Created by the platform. Optional in the pod: the
-  // server starts without it, and its tools and /status say the token is
+  // MINIFLUX_API_TOKEN. Created by the platform. Optional in the pod: the
+  // server starts without it, and its tools and /status say the API key is
   // missing.
   secretName: 'skimling-secrets',
+
+  // Miniflux's address, as MINIFLUX_URL. The default is its Service in the same
+  // cluster; the deployment's network policy must allow the connection.
+  minifluxUrl: 'http://miniflux.miniflux.svc.cluster.local',
 
   // Plain, non-secret settings, as env vars, e.g. { FETCH_TIMEOUT: '15' }.
   // They win over keys of the same name in `secretName`.

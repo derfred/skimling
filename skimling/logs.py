@@ -1,6 +1,6 @@
 """Logging for every process: one JSON object per line on stderr, shaped for Loki.
 
-    {"ts": "2026-11-26T09:14:03.120Z", "level": "info", "logger": "skimling.feedly",
+    {"ts": "2026-11-26T09:14:03.120Z", "level": "info", "logger": "skimling.miniflux",
      "msg": "listed unread", "stream": "global.all", "entries": 20}
 
 `msg` is a constant per event; whatever varies goes into its own flat snake_case field, passed as

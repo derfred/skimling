@@ -1,6 +1,6 @@
 """HTTP entry point: the MCP endpoint at /mcp and /healthz.
 
-The app does no authentication: whoever can reach /mcp reads and marks the user's Feedly. Access
+The app does no authentication: whoever can reach /mcp reads and marks the user's Miniflux. Access
 control belongs to the infrastructure in front of it (ingress auth, NetworkPolicy), as for remarkling.
 """
 
@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse
 
 from . import logs
 from .config import get_settings
-from .feedly import FeedlyError
+from .miniflux import MinifluxError
 from .mcp_server import mcp
 from .skim import get_skim
 
@@ -46,15 +46,15 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz")
     async def healthz():
-        """Liveness: the process answers. It does not call Feedly; /status does."""
+        """Liveness: the process answers. It does not call Miniflux; /status does."""
         return {"ok": True}
 
     @app.get("/status")
     async def status():
-        """Calls Feedly: 200 if the token works, 503 with the reason if not."""
+        """Calls Miniflux: 200 if the API key works, 503 with the reason if not."""
         try:
             return await get_skim().status()
-        except FeedlyError as e:
+        except MinifluxError as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
 
     app.mount("/", mcp_app)

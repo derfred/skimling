@@ -1,1 +1,1 @@
-"""Skimling: the user's Feedly reading list as an MCP server."""
+"""Skimling: the user's Miniflux reading list as an MCP server."""

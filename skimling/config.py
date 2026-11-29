@@ -16,11 +16,11 @@ def _env(name: str, default: str = "") -> str:
 
 @dataclass(frozen=True)
 class Settings:
-    # A Feedly developer access token (feedly.com/v3/auth/dev). It expires; a rejected token
-    # shows in /healthz and in every tool's error.
-    feedly_token: str = field(default_factory=lambda: _env("FEEDLY_ACCESS_TOKEN"))
-    feedly_api_url: str = field(default_factory=lambda: _env("FEEDLY_API_URL", "https://cloud.feedly.com/v3"))
-    # Fetching an original article page (get_entry, when Feedly holds only a summary).
+    # Where Miniflux is, without the /v1, and an API key from its Settings > API Keys. If either is
+    # missing or wrong, /status and every tool's error say so.
+    miniflux_url: str = field(default_factory=lambda: _env("MINIFLUX_URL"))
+    miniflux_token: str = field(default_factory=lambda: _env("MINIFLUX_API_TOKEN"))
+    # Fetching an original article page (get_entry, when Miniflux holds only a summary).
     fetch_timeout: float = field(default_factory=lambda: float(_env("FETCH_TIMEOUT", "15")))
     fetch_max_bytes: int = field(default_factory=lambda: int(_env("FETCH_MAX_BYTES", str(5 * 1024 * 1024))))
     # Hosts the MCP endpoint answers to (DNS rebinding protection). Empty turns the check off.

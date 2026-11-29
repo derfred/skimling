@@ -18,6 +18,8 @@
     local env =
       (if std.objectHas(cfg.env, 'MCP_ALLOWED_HOSTS') then []
        else [{ name: 'MCP_ALLOWED_HOSTS', value: std.join(',', allowedHosts) }])
+      + (if std.objectHas(cfg.env, 'MINIFLUX_URL') then []
+         else [{ name: 'MINIFLUX_URL', value: cfg.minifluxUrl }])
       + [{ name: k, value: cfg.env[k] } for k in std.objectFields(cfg.env)];
 
     [

@@ -1,40 +1,43 @@
 # skimling
 
-The user's Feedly reading list as an MCP server: skim unread items in a Claude conversation, read
+The user's Miniflux reading list as an MCP server: skim unread items in a Claude conversation, read
 an article as markdown, mark things read or saved. It knows nothing about the tablet. Sending an
 article there is the conversation's job: `get_entry` here, then remarkling's `push_document`.
 
 ```
 list_unread ─▶ compact rows: id, title, source, date, url, 240-char summary
-get_entry   ─▶ markdown: Feedly's full content, or the original page when Feedly has a teaser
-mark_entries ─▶ read / unread / saved (Read Later) / unsaved
+get_entry   ─▶ markdown: Miniflux's content, or the original page when Miniflux has a teaser
+mark_entries ─▶ read / unread / saved (starred) / unsaved
 ```
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `list_categories` | Categories (folders) with unread counts, plus the total |
-| `list_unread(category?, limit, newer_than?, continuation?)` | Unread entries, newest first. `category` is a label, `saved`, or a stream ID |
-| `list_saved(limit, continuation?)` | The Read Later list |
+| `list_categories` | Categories with unread counts, plus the total |
+| `list_unread(category?, limit, newer_than?, continuation?)` | Unread entries, newest first. `category` is a label, an ID, or `saved` |
+| `list_saved(limit, continuation?)` | The saved (starred) entries, read and unread |
 | `get_entry(entry_id, fetch_original?, max_chars)` | One article as markdown, with title, source and link on top. `text_from` says where the text came from |
 | `mark_entries(entry_ids, mark_as)` | `read`, `unread`, `saved` or `unsaved` |
-| `feedly_status` | Whether the token works, the account, and the rate limit |
+| `miniflux_status` | Whether the API key works, the account, and the Miniflux version |
 
 Listing and reading never mark anything read.
 
-## Feedly access
+"Saved" is Miniflux's star, not its "Save" button, which sends an entry to a third-party service.
 
-A developer access token from <https://feedly.com/v3/auth/dev> goes in `FEEDLY_ACCESS_TOKEN`.
-These tokens expire. When Feedly rejects the token, every tool returns a message telling the user
-to renew it, and `GET /status` answers 503. `GET /healthz` doesn't call Feedly.
+## Miniflux access
 
-Calls count against Feedly's rate limit. `list_unread` makes two to four calls: the profile on
-first use, the categories when given a label, the stream, and the unread counts. `get_entry` makes one call.
+`MINIFLUX_URL` is Miniflux's address without `/v1`, and `MINIFLUX_API_TOKEN` an API key from its
+Settings > API Keys. Miniflux must be 2.3.2 or newer. When Miniflux rejects the key, every tool returns a
+message telling the user to replace it, and `GET /status` answers 503. `GET /healthz` doesn't
+call Miniflux.
+
+`continuation` is a position in time rather than an offset, so marking a page read before
+asking for the next one skips nothing.
 
 ## Original pages
 
-When Feedly's text for an entry is under 1,500 characters, `get_entry` fetches the article URL and
+When Miniflux's text for an entry is under 1,500 characters, `get_entry` fetches the article URL and
 extracts the main text with trafilatura. Pass `fetch_original=false` to skip that, or `true` to
 always use the page. Fetches go only to http(s) hosts that resolve to public addresses, because
 the server runs inside the cluster. Each redirect hop is checked too. The check happens at
@@ -44,11 +47,11 @@ gets through. Egress policy is the real guard.
 ## HTTP
 
 - `/mcp` serves MCP over Streamable HTTP (stateless). It has no auth of its own: anything that can
-  reach it can read and mark the user's Feedly. Put it behind the same ingress auth and
+  reach it can read and mark the user's Miniflux. Put it behind the same ingress auth and
   NetworkPolicy as remarkling.
-- `/healthz` is liveness. `/status` checks the Feedly token.
+- `/healthz` is liveness. `/status` checks the Miniflux API key.
 
-Settings (see `.env.example`): `FEEDLY_ACCESS_TOKEN`, `FEEDLY_API_URL`, `MCP_ALLOWED_HOSTS`,
+Settings (see `.env.example`): `MINIFLUX_URL`, `MINIFLUX_API_TOKEN`, `MCP_ALLOWED_HOSTS`,
 `FETCH_TIMEOUT`, `FETCH_MAX_BYTES`, `LOG_FORMAT` (`text` for a terminal), `LOG_LEVEL`.
 
 ## Development
@@ -56,14 +59,14 @@ Settings (see `.env.example`): `FEEDLY_ACCESS_TOKEN`, `FEEDLY_API_URL`, `MCP_ALL
 ```sh
 uv sync
 uv run pytest
-FEEDLY_ACCESS_TOKEN=... LOG_FORMAT=text uv run skimling serve --port 8000
+MINIFLUX_URL=... MINIFLUX_API_TOKEN=... LOG_FORMAT=text uv run skimling serve --port 8000
 ```
 
 ## Layout
 
 ```
 skimling/
-  feedly.py      # Feedly Cloud API v3 client: profile, categories, counts, streams, entries, markers
+  miniflux.py    # Miniflux API v1 client: account, categories, entries, marking
   content.py     # HTML -> markdown, plain-text summaries, original-page fetch (trafilatura)
   skim.py        # what the tools do: compact rows, article markdown, marking
   mcp_server.py  # the MCP tools and instructions
@@ -91,8 +94,10 @@ jsonnet library in `deploy/jsonnet/` and moves the pin when a new release comes 
   8000) and a ClusterIP Service on port 80. It renders no Namespace, Secret, RBAC, ingress or
   network policy: those belong to the deployment. The settings are in
   `deploy/jsonnet/config.libsonnet`:
-  - `secretName`: its keys become env vars, here `FEEDLY_ACCESS_TOKEN`. It's optional, so the
+  - `secretName`: its keys become env vars, here `MINIFLUX_API_TOKEN`. It's optional, so the
     pod starts without it.
+  - `minifluxUrl`: becomes `MINIFLUX_URL`. It defaults to the in-cluster Service
+    `http://miniflux.miniflux.svc.cluster.local`.
   - `env`: plain settings.
   - `host`: added to `MCP_ALLOWED_HOSTS` next to the Service's in-cluster names.
   - `resources`.
@@ -104,4 +109,4 @@ jsonnet library in `deploy/jsonnet/` and moves the pin when a new release comes 
 
 ## Not done yet
 
-- Marking a whole category read up to an entry (Feedly's `lastReadEntryId`).
+- Marking a whole category read (Miniflux's `PUT /v1/categories/{id}/mark-all-as-read`).

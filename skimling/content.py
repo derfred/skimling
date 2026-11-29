@@ -1,4 +1,4 @@
-"""Article text: Feedly's HTML to markdown, and the original page when Feedly holds only a summary."""
+"""Article text: Miniflux's HTML to markdown, and the original page when Miniflux holds only a summary."""
 
 from __future__ import annotations
 

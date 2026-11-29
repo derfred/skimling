@@ -1,55 +1,65 @@
 import json
+from datetime import datetime
 
 import httpx
 import pytest
 
 from skimling.content import FetchError, _check_public, fetch_article, plain, to_markdown
-from skimling.feedly import FeedlyClient, FeedlyError, TokenRejected
+from skimling.miniflux import MinifluxClient, MinifluxError, TokenRejected
 from skimling.skim import Skim, row
 
-USER = "u-123"
-ALL = f"user/{USER}/category/global.all"
-TECH = f"user/{USER}/category/abc-uuid"
 LONG = "<p>" + "Lorem ipsum dolor sit amet. " * 80 + "</p>"
+CATEGORIES = [{"id": 1, "title": "All", "feed_count": 1, "total_unread": 37},
+              {"id": 7, "title": "Tech", "feed_count": 2, "total_unread": 5}]
 
 
-def entry(i: int, body: str = "<p>Short teaser.</p>", **extra) -> dict:
-    return {"id": f"e{i}", "title": f"Post {i}", "origin": {"title": "Blog"}, "published": 1764324000000,
-            "alternate": [{"href": f"https://example.com/{i}", "type": "text/html"}],
-            "summary": {"content": body}, "unread": True, **extra}
+def entry(i: int, body: str = "<p>Short teaser.</p>", published: str = "2025-11-28T10:00:00Z", **extra) -> dict:
+    return {"id": i, "title": f"Post {i}", "feed": {"id": 3, "title": "Blog"}, "published_at": published,
+            "url": f"https://example.com/{i}", "content": body, "status": "unread", "starred": False,
+            "author": "", **extra}
 
 
-class FakeFeedly:
-    """A Feedly API over httpx.MockTransport; records every request."""
+class FakeMiniflux:
+    """A Miniflux API over httpx.MockTransport; records every request."""
 
-    def __init__(self, status: int = 200):
+    def __init__(self, status: int = 200, entries: list[dict] | None = None):
         self.status = status
         self.requests: list[httpx.Request] = []
-        self.entries = {"e1": entry(1), "e2": entry(2, content={"content": LONG})}
+        self.entries = {e["id"]: e for e in entries or [entry(2, LONG, "2025-11-28T11:00:00Z"), entry(1)]}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.status != 200:
             return httpx.Response(self.status, text="nope")
-        path = request.url.path.removeprefix("/v3")
-        headers = {"X-RateLimit-Count": "7", "X-RateLimit-Limit": "250", "X-RateLimit-Reset": "600"}
-        if path == "/profile":
-            return httpx.Response(200, json={"id": USER, "fullName": "Reader"}, headers=headers)
-        if path == "/categories":
-            return httpx.Response(200, json=[{"id": TECH, "label": "Tech"}])
-        if path == "/markers/counts":
-            return httpx.Response(200, json={"unreadcounts": [{"id": ALL, "count": 42}, {"id": TECH, "count": 5}]})
-        if path == "/streams/contents":
-            return httpx.Response(200, json={"items": list(self.entries.values()), "continuation": "next"})
-        if path == "/entries/.mget":
-            return httpx.Response(200, json=[self.entries[i] for i in json.loads(request.content) if i in self.entries])
-        if path == "/markers":
-            return httpx.Response(200)
-        return httpx.Response(404)
+        path, q = request.url.path, request.url.params
+        if path == "/v1/me":
+            return httpx.Response(200, json={"id": 1, "username": "reader"})
+        if path == "/v1/version":
+            return httpx.Response(200, json={"version": "2.3.5"})
+        if path == "/v1/categories":
+            return httpx.Response(200, json=CATEGORIES)
+        if path == "/v1/entries" and request.method == "PUT":
+            body = json.loads(request.content)
+            for i in body.pop("entry_ids"):
+                self.entries[i].update(body)
+            return httpx.Response(204)
+        if path == "/v1/entries":
+            def at(e):
+                return datetime.fromisoformat(e["published_at"]).timestamp()
+            found = [e for e in self.entries.values()
+                     if ("status" not in q or e["status"] == q["status"])
+                     and ("starred" not in q or e["starred"])
+                     and ("published_before" not in q or at(e) < int(q["published_before"]))
+                     and ("published_after" not in q or at(e) > int(q["published_after"]))]
+            found.sort(key=at, reverse=True)
+            return httpx.Response(200, json={"total": len(found), "entries": found[:int(q["limit"])]})
+        e = self.entries.get(int(path.rsplit("/", 1)[1])) if path.startswith("/v1/entries/") else None
+        return httpx.Response(200, json=e) if e else httpx.Response(404, json={"error_message": "resource not found"})
 
 
-def make(status: int = 200, original: str | Exception = "# Full\n\n" + "Whole article text. " * 100):
-    fake = FakeFeedly(status)
+def make(status: int = 200, original: str | Exception = "# Full\n\n" + "Whole article text. " * 100,
+         entries: list[dict] | None = None):
+    fake = FakeMiniflux(status, entries)
     fetched: list[str] = []
 
     async def fetch(url: str) -> str:
@@ -58,89 +68,161 @@ def make(status: int = 200, original: str | Exception = "# Full\n\n" + "Whole ar
             raise original
         return original
 
-    client = FeedlyClient("tok", "https://feedly.test/v3", transport=httpx.MockTransport(fake))
+    client = MinifluxClient("tok", "https://miniflux.test", transport=httpx.MockTransport(fake))
     return Skim(client, fetch), fake, fetched
+
+
+def listing(fake: FakeMiniflux) -> httpx.Request:
+    return next(r for r in fake.requests if r.url.path == "/v1/entries")
 
 
 async def test_list_unread_resolves_category_label_and_shapes_rows():
     skim, fake, _ = make()
     out = await skim.list_entries("tech", limit=500)
-    assert out["category"] == "Tech" and out["unread_in_category"] == 5 and out["continuation"] == "next"
-    assert out["entries"][0] == {"id": "e1", "title": "Post 1", "source": "Blog", "published": "2025-11-28T10:00+00:00",
+    assert out["category"] == "Tech" and out["unread_in_category"] == 2 and out["continuation"] is None
+    assert out["entries"][1] == {"id": 1, "title": "Post 1", "source": "Blog", "published": "2025-11-28T10:00+00:00",
                                  "url": "https://example.com/1", "summary": "Short teaser.", "saved": False}
-    stream = next(r for r in fake.requests if r.url.path.endswith("/streams/contents"))
-    assert stream.url.params["streamId"] == TECH
-    assert stream.url.params["count"] == "100"  # capped
-    assert stream.url.params["unreadOnly"] == "true"
-    assert stream.headers["Authorization"] == "Bearer tok"
+    params = listing(fake).url.params
+    assert params["category_id"] == "7" and params["status"] == "unread"
+    assert params["limit"] == "100"  # capped
+    assert listing(fake).headers["X-Auth-Token"] == "tok"
+
+
+@pytest.mark.parametrize("category, id_, starred", [
+    (None, None, None), ("7", "7", None), ("saved", None, "true"),
+    ("All", "1", None),  # a category of that title, Miniflux's default one, not everything
+])
+async def test_category_filters(category, id_, starred):
+    skim, fake, _ = make()
+    await skim.list_entries(category)
+    params = listing(fake).url.params
+    assert params.get("category_id") == id_ and params.get("starred") == starred
 
 
 async def test_unknown_category_lists_the_real_ones():
     skim, _, _ = make()
-    with pytest.raises(FeedlyError, match="Categories: Tech"):
+    with pytest.raises(MinifluxError, match="Categories: All, Tech"):
         await skim.list_entries("Cooking")
 
 
-async def test_default_stream_is_everything_and_newer_than_is_ms():
+async def test_categories_have_unread_counts():
+    skim, _, _ = make()
+    out = await skim.categories()
+    assert out["unread_total"] == 42
+    assert out["categories"][1] == {"label": "Tech", "id": 7, "unread": 5}
+
+
+async def test_newer_than_is_epoch_seconds_and_the_count_ignores_it():
     skim, fake, _ = make()
-    await skim.list_entries(newer_than="2026-11-28T00:00:00Z")
-    stream = next(r for r in fake.requests if r.url.path.endswith("/streams/contents"))
-    assert stream.url.params["streamId"] == ALL
-    assert stream.url.params["newerThan"] == "1795824000000"
+    out = await skim.list_entries(newer_than="2025-11-28T10:30:00Z")
+    assert [e["id"] for e in out["entries"]] == [2] and out["unread_in_category"] == 2
+    assert listing(fake).url.params["published_after"] == "1764325800"
+
+
+async def test_bad_dates_and_continuations_are_reported():
+    skim, _, _ = make()
+    with pytest.raises(MinifluxError, match="ISO"):
+        await skim.list_entries(newer_than="yesterday")
+    with pytest.raises(MinifluxError, match="continuation"):
+        await skim.list_entries(continuation="next")
+
+
+@pytest.mark.parametrize("mark", [False, True])
+async def test_paging_shows_every_entry_once(mark):
+    # Several entries per second, with different fractions, and more in one second than fit a page.
+    times = ["10:00:03Z"] + [f"10:00:02.{i}00Z" for i in range(7)] + ["10:00:01Z", "10:00:01Z", "10:00:00Z"]
+    skim, _, _ = make(entries=[entry(i + 1, published=f"2025-11-28T{t}") for i, t in enumerate(times)])
+    shown: list[int] = []
+    continuation = None
+    while True:
+        out = await skim.list_entries(limit=3, continuation=continuation)
+        ids = [e["id"] for e in out["entries"]]
+        assert ids
+        shown += ids
+        if mark:
+            await skim.mark(ids, "read")
+        continuation = out["continuation"]
+        if continuation is None:
+            break
+    assert sorted(shown) == list(range(1, len(times) + 1))
+
+
+async def test_list_saved_includes_read_entries():
+    skim, _, _ = make(entries=[entry(1, starred=True, status="read"), entry(2)])
+    out = await skim.list_saved()
+    assert [e["id"] for e in out["entries"]] == [1] and out["entries"][0]["saved"] is True
 
 
 async def test_teaser_fetches_the_original_page():
     skim, _, fetched = make()
-    out = await skim.get_entry("e1")
+    out = await skim.get_entry(1)
     assert fetched == ["https://example.com/1"]
-    assert out["text_from"] == "original page"
+    assert out["text_from"] == "original page" and out["unread"] is True
     assert out["markdown"].startswith("# Post 1\n\n*Blog · 2025-11-28T10:00+00:00*\n<https://example.com/1>")
     assert "Whole article text." in out["markdown"]
 
 
 async def test_full_content_is_used_without_fetching():
     skim, _, fetched = make()
-    out = await skim.get_entry("e2")
-    assert fetched == [] and out["text_from"] == "feedly" and "Lorem ipsum" in out["markdown"]
+    out = await skim.get_entry(2)
+    assert fetched == [] and out["text_from"] == "miniflux" and "Lorem ipsum" in out["markdown"]
 
 
-async def test_failed_fetch_falls_back_to_feedly_text_with_a_note():
+async def test_failed_fetch_falls_back_to_miniflux_text_with_a_note():
     skim, _, _ = make(original=FetchError("boom"))
-    out = await skim.get_entry("e1")
-    assert out["text_from"] == "feedly" and "boom" in out["note"] and "Short teaser." in out["markdown"]
+    out = await skim.get_entry(1)
+    assert out["text_from"] == "miniflux" and "boom" in out["note"] and "Short teaser." in out["markdown"]
+
+
+async def test_unknown_entry():
+    skim, _, _ = make()
+    with pytest.raises(MinifluxError, match="No Miniflux entry 99"):
+        await skim.get_entry(99)
 
 
 async def test_truncates_long_articles():
     skim, _, _ = make()
-    out = await skim.get_entry("e2", max_chars=500)
+    out = await skim.get_entry(2, max_chars=500)
     assert out["truncated"] and out["markdown"].endswith("[…truncated]")
 
 
-async def test_mark_sends_the_feedly_action():
+@pytest.mark.parametrize("as_, change", [
+    ("read", {"status": "read"}), ("unread", {"status": "unread"}),
+    ("saved", {"starred": True}), ("unsaved", {"starred": False}),
+])
+async def test_mark_sends_the_change(as_, change):
     skim, fake, _ = make()
-    assert await skim.mark(["e1", "e2"], "read") == {"marked": 2, "as": "read"}
-    body = json.loads(fake.requests[-1].content)
-    assert body == {"action": "markAsRead", "type": "entries", "entryIds": ["e1", "e2"]}
-    with pytest.raises(FeedlyError):
-        await skim.mark(["e1"], "archived")
+    assert await skim.mark([1, 2], as_) == {"marked": 2, "as": as_}
+    assert json.loads(fake.requests[-1].content) == {"entry_ids": [1, 2], **change}
 
 
-async def test_rejected_token_says_how_to_renew():
+async def test_mark_refuses_other_values():
+    skim, _, _ = make()
+    with pytest.raises(MinifluxError):
+        await skim.mark([1], "archived")
+
+
+async def test_rejected_key_says_how_to_replace_it():
     skim, _, _ = make(status=401)
-    with pytest.raises(TokenRejected, match="feedly.com/v3/auth/dev"):
+    with pytest.raises(TokenRejected, match="Settings > API Keys"):
         await skim.categories()
 
 
-async def test_status_reports_rate_limit():
+@pytest.mark.parametrize("response", [httpx.Response(200, text="<html>Log in</html>"),
+                                      httpx.Response(302, headers={"location": "/login"})])
+async def test_a_login_page_is_an_error_not_a_crash(response):
+    client = MinifluxClient("tok", "https://miniflux.test", transport=httpx.MockTransport(lambda _: response))
+    with pytest.raises(MinifluxError):
+        await client.me()
+
+
+async def test_status_reports_account_and_version():
     skim, _, _ = make()
-    out = await skim.status()
-    assert out["account"] == "Reader" and out["rate_limit"]["used"] == 7 and out["rate_limit"]["limit"] == 250
+    assert await skim.status() == {"ok": True, "account": "reader", "miniflux_version": "2.3.5"}
 
 
-def test_row_prefers_canonical_url_and_detects_saved():
-    e = entry(3, canonicalUrl="https://canon/3", tags=[{"id": f"user/{USER}/tag/global.saved"}])
-    r = row(e)
-    assert r["url"] == "https://canon/3" and r["saved"] is True
+def test_row_normalises_to_utc():
+    assert row(entry(3, published="2025-11-28T11:00:00.123456+01:00"))["published"] == "2025-11-28T10:00+00:00"
 
 
 def test_html_helpers():
