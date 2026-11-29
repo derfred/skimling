@@ -1,0 +1,85 @@
+// skimling's Kubernetes objects, as a dependency-free jsonnet library.
+//
+//   local skimling = import 'github.com/derfred/skimling/deploy/jsonnet/main.libsonnet';
+//   skimling.objects(skimling.config)
+//
+{
+  config:: import 'config.libsonnet',
+
+  objects(cfg):: (
+    local labels = { 'app.kubernetes.io/name': cfg.name };
+    local meta(name) = { name: name, namespace: cfg.namespace, labels: labels };
+
+    // The public host, and the Service's names for in-cluster MCP clients.
+    local allowedHosts = (if cfg.host == null then [] else [cfg.host]) + [
+      std.join('.', [cfg.name] + suffix)
+      for suffix in [[], [cfg.namespace], [cfg.namespace, 'svc'], [cfg.namespace, 'svc', 'cluster', 'local']]
+    ];
+    local env =
+      (if std.objectHas(cfg.env, 'MCP_ALLOWED_HOSTS') then []
+       else [{ name: 'MCP_ALLOWED_HOSTS', value: std.join(',', allowedHosts) }])
+      + (if std.objectHas(cfg.env, 'MINIFLUX_URL') then []
+         else [{ name: 'MINIFLUX_URL', value: cfg.minifluxUrl }])
+      + [{ name: k, value: cfg.env[k] } for k in std.objectFields(cfg.env)];
+
+    [
+      {
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+        metadata: meta(cfg.name) + { labels+: { 'app.kubernetes.io/version': cfg.version } },
+        spec: {
+          replicas: 1,
+          selector: { matchLabels: labels },
+          template: {
+            metadata: { labels: labels },
+            spec: {
+              securityContext: {
+                runAsNonRoot: true,
+                runAsUser: 1001,  // the image's `app` user (Dockerfile)
+                runAsGroup: 1001,
+                seccompProfile: { type: 'RuntimeDefault' },
+              },
+              containers: [{
+                name: 'server',
+                image: cfg.image,
+                args: ['skimling', 'serve', '--port', '8000'],
+                securityContext: {
+                  allowPrivilegeEscalation: false,
+                  readOnlyRootFilesystem: true,
+                  capabilities: { drop: ['ALL'] },
+                },
+                envFrom: [{ secretRef: { name: cfg.secretName, optional: true } }],
+                env: env,
+                ports: [{ name: 'http', containerPort: 8000, protocol: 'TCP' }],
+                readinessProbe: {
+                  httpGet: { path: '/healthz', port: 'http' },
+                  initialDelaySeconds: 3,
+                  periodSeconds: 10,
+                },
+                livenessProbe: {
+                  httpGet: { path: '/healthz', port: 'http' },
+                  initialDelaySeconds: 10,
+                  periodSeconds: 30,
+                },
+                resources: cfg.resources,
+                // Python and trafilatura write nothing but temp files.
+                volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+              }],
+              volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+            },
+          },
+        },
+      },
+      {
+        apiVersion: 'v1',
+        kind: 'Service',
+        metadata: meta(cfg.name),
+        spec: {
+          type: 'ClusterIP',
+          selector: labels,
+          ports: [{ name: 'http', port: 80, targetPort: 'http', protocol: 'TCP' }],
+        },
+      },
+    ]
+  ),
+}
